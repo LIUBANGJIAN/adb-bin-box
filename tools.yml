@@ -1136,6 +1136,23 @@ tools:
       # mirrors.ustc.edu.cn, mirrors.aliyun.com, mirrors.tuna all dead for this
       # path, so a `mirror:` fallback would only add a slow failure).
       url: "https://busybox.net/downloads/busybox-{version}.tar.bz2"
+      # busybox.net is a single point of failure with no distro mirror carrying
+      # the tarball (2026-12 probe: the .tar.gz does not exist; mirrors.edge.
+      # kernel.org, mirrors.kernel.org, mirror.nju.edu.cn, mirrors.ustc.edu.cn,
+      # mirrors.aliyun.com, mirror.sjtu.edu.cn all 404; the Chinese university
+      # mirrors answer 403).  It is also flaky from GitHub runners: build run
+      # #29 lost busybox/x86_64 to `curl: (28) Failed to connect to
+      # busybox.net:443 after 30002 ms` on all three attempts while the other
+      # three ABIs downloaded fine in the same run, and the origin was
+      # reachable from a normal host.
+      #
+      # sources.buildroot.net is Buildroot's official source cache and serves
+      # the byte-identical tarball: origin, buildroot and openwrt all produced
+      # sha256 34f9ea6ff8636f2c... (2695723 bytes) on 2026-12-07.  Origin stays
+      # first — Buildroot only caches versions its own package pins, so the
+      # mirror can lag a fresh upstream release; it is a fallback, never the
+      # primary.
+      mirror: "https://sources.buildroot.net/busybox/busybox-{version}.tar.bz2"
       strip_components: 1
     build_system: make
     tier: 0
