@@ -62,6 +62,14 @@ HOOK_KEYS = [
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
+# ``version: latest`` is a sentinel, not a version: it means "resolve the
+# upstream newest stable release once per build run" (build/gen/version_resolver.py).
+# It is only ever legal together with ``fallback_version`` + ``version_source``;
+# the build itself always receives a concrete version (see ``spec_for``).
+LATEST = "latest"
+
+VERSION_SOURCE_TYPES = {"index", "github"}
+
 
 class ManifestError(Exception):
     """Raised when a manifest is structurally invalid."""
@@ -247,6 +255,34 @@ def normalize_source(raw: Optional[Dict[str, Any]], version: str) -> Dict[str, A
     }
 
 
+def normalize_version_source(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalise ``version_source`` (only meaningful for ``version: latest``).
+
+    An absent block stays a dict of ``None`` so the emitted shell contract and
+    the resolver always see the same shape.
+    """
+    if raw is None:
+        return {"type": None, "url": None, "pattern": None}
+    if not isinstance(raw, dict):
+        raise ManifestError("version_source must be a mapping, got %r" % raw)
+    stype = raw.get("type")
+    if stype is None:
+        return {"type": None, "url": None, "pattern": None}
+    stype = str(stype)
+    if stype not in VERSION_SOURCE_TYPES:
+        raise ManifestError(
+            "version_source.type %r not in %s"
+            % (stype, sorted(VERSION_SOURCE_TYPES))
+        )
+    url = raw.get("url")
+    pattern = raw.get("pattern")
+    return {
+        "type": stype,
+        "url": str(url) if url else None,
+        "pattern": str(pattern) if pattern else None,
+    }
+
+
 def normalize_configure(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     cfg = dict(raw or {})
     return {
@@ -323,6 +359,38 @@ def normalize_tool(
         raise ManifestError("tool %r missing 'version'" % tool_id)
 
     version = str(raw["version"])
+    fallback_version = raw.get("fallback_version")
+    fallback_version = (
+        str(fallback_version) if fallback_version is not None else None
+    )
+    version_regex = raw.get("version_regex")
+    version_regex = str(version_regex) if version_regex is not None else None
+    version_source = normalize_version_source(raw.get("version_source"))
+
+    # A ``latest`` entry that cannot be resolved has exactly one legal exit:
+    # its own ``fallback_version``.  Refuse the entry up front otherwise --
+    # a build must never invent a version nobody wrote down.
+    if version == LATEST:
+        if not fallback_version:
+            raise ManifestError(
+                "tool %r: version 'latest' requires 'fallback_version'" % tool_id
+            )
+        if not version_source["type"]:
+            raise ManifestError(
+                "tool %r: version 'latest' requires 'version_source'" % tool_id
+            )
+        if version_source["type"] == "index" and not (
+            version_source["url"] and version_source["pattern"]
+        ):
+            raise ManifestError(
+                "tool %r: version_source type 'index' requires 'url' and 'pattern'"
+                % tool_id
+            )
+        if version_source["type"] == "github" and not raw.get("repo"):
+            raise ManifestError(
+                "tool %r: version_source type 'github' requires 'repo'" % tool_id
+            )
+
     build_system = str(raw.get("build_system", "autotools"))
     if build_system not in BUILD_SYSTEMS:
         raise ManifestError(
@@ -345,6 +413,9 @@ def normalize_tool(
         "id": str(tool_id),
         "name": str(raw.get("name", tool_id)),
         "version": version,
+        "fallback_version": fallback_version,
+        "version_source": version_source,
+        "version_regex": version_regex,
         "repo": str(raw.get("repo", "")),
         "build_system": build_system,
         "source": normalize_source(raw.get("source"), version),
@@ -501,14 +572,25 @@ class Manifest:
     def enabled_tools(self) -> List[Dict[str, Any]]:
         return [t for t in self.tools if t["enabled"]]
 
-    def spec_for(self, tool_id: str, abi: str) -> Dict[str, Any]:
-        """Return the tool spec with ``abi_overrides[abi]`` deep-merged in."""
+    def spec_for(
+        self, tool_id: str, abi: str, version: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Return the tool spec with ``abi_overrides[abi]`` deep-merged in.
+
+        ``version`` replaces the manifest's ``version`` before re-normalisation,
+        which is how a resolved ``version: latest`` reaches the build: the whole
+        spec is rebuilt from the raw entry, so ``source.url``/``tag`` are
+        expanded against the *concrete* version instead of the word "latest".
+        """
         # ``self.tools`` is already normalised; merge overrides on the *raw* form
         # (kept by ``load_manifest``) and re-normalise, so that deep-merge
         # semantics of abi_overrides are honoured (system_design.md §3.2).
         raw = self._raw_tool(tool_id)
         override = (raw.get("abi_overrides") or {}).get(abi, {})
         merged = deep_merge(raw, override)
+        if version:
+            merged = dict(merged)
+            merged["version"] = str(version)
         return normalize_tool(merged, self.defaults, self.matrix)  # type: ignore[arg-type]
 
     def resolve_deps(self, tool_id: str, abi: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -594,7 +676,11 @@ def emit_shell(
     manifest: Manifest, tool_id: str, abi: str, args: argparse.Namespace
 ) -> str:
     """Emit a bash snippet describing one (tool, abi) build context."""
-    spec = manifest.spec_for(tool_id, abi)
+    # ``--version`` carries a concrete version for a ``version: latest`` entry
+    # (resolved once by generate_matrix.py).  The spec is rebuilt from the raw
+    # entry so every ``{version}`` in source.url/mirror/tag is re-expanded.
+    override = getattr(args, "version", None) or ""
+    spec = manifest.spec_for(tool_id, abi, version=override or None)
     abi_spec = manifest.matrix.get(abi)  # type: ignore[union-attr]
     mapping = _token_map(args)
     mapping.setdefault("ZIG_TARGET", abi_spec.zig_target)
@@ -807,6 +893,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "shell", parents=[common], help="emit bash build context for tool+abi"
     )
     _add_context_args(p_shell)
+    p_shell.add_argument(
+        "--version",
+        default="",
+        help="concrete version override (resolves a 'version: latest' entry; "
+        "re-expands source.url/mirror/tag against it)",
+    )
     p_shell.set_defaults(func=_cmd_shell)
 
     p_dep_shell = sub.add_parser(

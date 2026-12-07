@@ -6,9 +6,9 @@
 
 > 把命令行工具编译成 **Android 上可直接 `adb push` 运行的静态二进制**的构建工厂。
 >
-> **GitHub Actions** + **Zig 内置 musl 交叉编译**，一次产出 **25 个工具 × 4 个 ABI**（`arm64-v8a` / `armeabi-v7a` / `x86_64` / `x86`，`stunnel` 只出前三个）的**单文件、无动态依赖**产物，共 **99 个并行 job**。
+> **GitHub Actions** + **Zig 内置 musl 交叉编译**，一次产出 **26 个工具 × 4 个 ABI**（`arm64-v8a` / `armeabi-v7a` / `x86_64` / `x86`，`stunnel` 只出前三个）的**单文件、无动态依赖**产物，共 **103 个并行 job**。
 >
-> 当前状态：主分支全绿（99/99），每周日自动编译发布一版。
+> 当前状态：`busybox` 之前的 99 个 job 全绿；新增 `busybox` × 4 ABI 后的 **103 个 job 尚未跑过 CI**（本地无 zig/gcc 工具链，只能做 Python/shell 层离线验证）。每周日自动编译发布一版。
 
 ---
 
@@ -63,6 +63,46 @@
 | `nano` | 8.1 | `nano` | 终端编辑器 | 否 |
 | `ncdu` | 1.20 | `ncdu` | 交互式磁盘占用分析 | 否 |
 
+### Shell 与基础命令
+
+| 工具 | 版本 | 二进制 | 用途 | 需 root |
+|---|---|---|---|---|
+| `busybox` | **latest**（当前 1.38.0） | `busybox` | 一个静态二进制里塞进 ~400 个 applet：`sh` `awk` `sed` `grep` `tar` `vi` `find` `xargs` `wget`… | 否 |
+
+> **`busybox` 是唯一版本不钉死的工具**：清单里写的是 `version: latest`，每次 CI 都去 `busybox.net/downloads/` 重新解析一遍「当前最新稳定版」，所以上游发布 1.39 之后**不需要改本仓库任何文件**就会自动跟上。机制、失败退路与"绝不给产物标错版本"的约束见下方「版本自动跟随上游」。
+
+`busybox` 的典型用法（设备上往往自带一个被阉割的 `toybox`，静态 busybox 是可靠的替代）：
+
+```sh
+adb push arm64-v8a/busybox /data/local/tmp/busybox
+adb shell chmod +x /data/local/tmp/busybox
+adb shell /data/local/tmp/busybox --list | head          # 看这一版带了哪些 applet
+adb shell /data/local/tmp/busybox ash                    # 直接进它自己的 shell
+# 想在 /data/local/tmp/bin 下建全套软链：
+adb shell '/data/local/tmp/busybox --install -s /data/local/tmp/bin'
+```
+
+---
+
+## 版本自动跟随上游（`version: latest`）
+
+绝大多数工具版本钉死在 `tools.yml`，只有 `busybox` 例外。折中方案不是"少写一个版本号"，而是把**解析**变成构建流水线里一个真实环节：
+
+| 环节 | 行为 |
+|---|---|
+| **解析时机** | `generate` job 里、任何构建开始之前，**每个工具一次**（不是每个 ABI 一次）。四个 ABI 共用同一个数字 |
+| **来源** | `version_source.type: index` → 抓 `https://busybox.net/downloads/` 目录页，正则 `busybox-(\d+\.\d+\.\d+)\.tar\.bz2` 取最高版本。正则锚在文件名上，因此 `busybox-1.39.0-pre1.tar.bz2` 天然不匹配 |
+| **为什么不用 GitHub** | 上游不发 GitHub release，唯一镜像 `mirror/busybox` 还停在 `1_36_1`（陈旧） |
+| **解析失败** | 只有一条合法退路：清单里的 `fallback_version`（当前 `1.38.0`），并打 `::warning::`。没有 `fallback_version` 的 `latest` 条目在**清单校验阶段就被拒绝** |
+| **绝不错标版本** | 打包**不重新解析**，只用构建前产出的版本映射；拿不到映射就 **exit 1**，绝不会把字符串 `latest` 写进归档名或 `manifest.json` |
+
+本地预览解析结果（会联网）：
+
+```sh
+python build/gen/version_resolver.py --tools tools.yml --out /tmp/resolved.json && cat /tmp/resolved.json
+# {"busybox": {"source": "index", "version": "1.38.0"}}
+```
+
 ---
 
 ## 为什么是静态 + musl + Zig
@@ -91,7 +131,7 @@ schedule:
   - cron: "47 19 * * 0"   # 北京时间 周一 03:47 —— 备份
 ```
 
-* 全量 99 个 job → 打包 → 建 Release，单次约 35~50 分钟，无需人工操作。
+* 全量 103 个 job → 打包 → 建 Release，单次约 35~50 分钟，无需人工操作。
 * **为什么要两个槽位**：单个 cron 是单点，GitHub 的 `schedule` 是 best-effort，会延迟甚至直接漏触发（2026-11-01 那次就是整次没跑）。备份槽位只在“主跑没产出”时才干活——`prepare` 会先比对本周的 Release 是否已存在，已存在就直接空转，所以两个槽位绝不会重复发布、也不会互相覆盖。
 * 定在 `:47` 而不是整点：整点是调度器最拥塞的时段。
 * tag 取**该次发布所属周日**的北京日期，例如 `v2026.11.01`。备份槽位落在北京周一 03:47，靠这条规则仍然产出 `v<周日>` 而不是 `v<周一>`；同一天重复跑会退化成 `v2026.11.01-r2`、`-r3`（不会撞车）。
@@ -123,7 +163,7 @@ schedule:
 两者可组合（`tools=curl` + `abis=arm64-v8a` → 1 个 job）。命令行等价写法：
 
 ```sh
-python build/gen/generate_matrix.py tools.yml --deps deps.yml --count-only          # 99
+python build/gen/generate_matrix.py tools.yml --deps deps.yml --count-only          # 103
 python build/gen/generate_matrix.py tools.yml --deps deps.yml --only curl,htop --count-only
 python build/gen/generate_matrix.py tools.yml --deps deps.yml --only curl,htop --abis x86_64 --count-only
 python build/gen/generate_matrix.py tools.yml --deps deps.yml --exclude strace --count-only
@@ -197,6 +237,7 @@ curl -fLO https://gh-proxy.com/https://github.com/LIUBANGJIAN/adb-bin-box/releas
 | **dropbear** | **需要 root** | 监听 22 端口需特权；host key 目录须可写（如 `/data/local/tmp/dropbear`），用 `-R` 走公钥认证 |
 | **sqlite3** | 读 app 数据库需权限 | `/data/data/<pkg>/databases/*` 只有该 app uid 或 root 可读；可用 `adb shell run-as <pkg>` 或 root |
 | **nano / ncdu** | 终端依赖 | 需要能用 `TERM` 的 shell（adb shell 默认可用）；`ncdu` 扫描 `/data` 同样受文件权限限制 |
+| **busybox** | **applet 权限跟随自身** | 它是**静态 musl** 构建，所以里面所有 applet 都走 musl 的 syscall 路径，**不走 Android `netd`**：`busybox ping` 用 raw socket（需 root），`nslookup`/`wget` 读 `/etc/resolv.conf`（Android 上没有，同上面「DNS 解析」的规避办法）。`busybox ash`、`awk`、`sed`、`tar`、`vi` 这类纯用户态 applet 无需 root |
 | **horst** | 除 root 外还需 monitor 模式 | 多数原厂 ROM 的 WiFi 驱动不支持，开了也抓不到 |
 
 > 结论：**`--version` 类验证一定可用；真正干活取决于目标功能是否需要 root / 域名解析 / TLS。**
@@ -250,7 +291,15 @@ python build/gen/generate_matrix.py tools.yml --deps deps.yml --count-only   # �
 > 需要打补丁 → 放 `patches/<tool>-<reason>.patch` 并在工具条目写 `patches: [...]`；
 > 需要自定义步骤 → 用 `build/hooks/<tool>.sh` + `hooks:` 字段（见 `build/hooks/example.sh`）；
 > 需要某 ABI 特殊处理 → `abi_overrides.<abi>`（深度合并，**列表整体替换**）；
-> 上游源站不稳 → `source.mirror`（主源失败/返回坏包后自动切镜像）。
+> 上游源站不稳 → `source.mirror`（主源失败/返回坏包后自动切镜像）；
+> **想让版本自动跟随上游最新稳定版** → `version: latest` + 必填的 `fallback_version` 与 `version_source`（见「版本自动跟随上游」）；`build_system: make` 且上游 Makefile 无条件写死 `CC` 时，用 `make.args: ["CC=$CC", "AR=$AR"]`，driver 会在构建时展开这些 Zig 契约变量。
+
+**加完先本地跑一遍离线测试**（零网络，几秒钟）：
+
+```sh
+python -m unittest discover -s build/tests -p "test_*.py" -v   # 解析链 / latest 校验 / 版本覆盖
+for t in build/tests/test_*.sh; do bash "$t"; done              # make 参数展开 / 打包命名
+```
 
 ---
 
@@ -275,11 +324,12 @@ bash build/local/build_local.sh --all
 
 ```
 tools.yml / deps.yml            声明式清单（唯一真源，用户改这里）
-build/gen/                      manifest 解析 / 校验 / 矩阵生成（只读清单，不编译）
+build/gen/                      manifest 解析 / 校验 / 矩阵生成 / 版本解析（只读清单，不编译）
 build/engine/                   通用构建引擎（build.sh / common.sh / detect-artifact.sh）
 build/systems/                  各构建系统驱动 + 依赖库交叉编译（deps.sh）
 build/verify/                   ELF 硬门禁 + QEMU 冒烟（只判定，无副作用）
 build/package/                  产物命名 / 打包 / 校验和 / release notes
+build/tests/                    离线单测（零网络；lint workflow 执行）
 build/hooks/                    按工具的钩子（pre_configure / pre_build / post_*）
 build/local/                    本地复现 + zig 安装
 patches/                        上游补丁
@@ -324,6 +374,7 @@ dist/                           产物（gitignore；CI 上传为 artifact）
 | 工具 | 许可证 |
 |---|---|
 | `htop` / `strace` / `stress-ng` / `fio` / `memtester` / `nano` / `pv` / `mtr` / `nload` / `nethogs` / `rsync` / `socat` / `horst` / `stunnel` / `arp-scan` | GPL 系（多为 GPL-2.0-or-later，`rsync`/`nano`/`pv` 为 GPL-3.0-or-later） |
+| `busybox` | **GPL-2.0**（`version: latest`，所以每个产物的实际源码版本以该次发布的 `manifest.json` / 归档内 `README.txt` 记录为准 —— 这也是必须把解析出的真实版本写进产物元数据的原因之一） |
 
 * 打包时每个 tar.gz 内含 `LICENSE-NOTICE.txt`；若你把某工具的完整许可证文本放入 `LICENSES/<tool>/`，会被一并打进包里。
 * **GPL 工具**：对外分发其二进制时，你必须能让接收方获取**完全相同版本**的源码 —— 可直接引用上游 release tarball + 本仓库锁定的版本/清单/构建脚本。

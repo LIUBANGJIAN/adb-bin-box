@@ -112,6 +112,25 @@
         }
       }
     },
+    "versionSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "description": "'index' scrapes a directory listing (busybox.net style); 'github' uses /releases/latest then /tags on `repo`.",
+          "enum": ["index", "github"]
+        },
+        "url": {
+          "description": "index only: page that lists the release tarballs (e.g. https://busybox.net/downloads/).",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "index only: regex whose group 1 is the version. Anchor it on the file name so -rc/-pre snapshots cannot match (e.g. busybox-(\\d+\\.\\d+\\.\\d+)\\.tar\\.bz2).",
+          "type": "string"
+        }
+      }
+    },
     "toolEntry": {
       "type": "object",
       "additionalProperties": false,
@@ -119,7 +138,19 @@
       "properties": {
         "id": { "$ref": "#/$defs/slug" },
         "name": { "type": "string" },
-        "version": { "type": "string" },
+        "version": {
+          "description": "Pinned upstream version, or the literal 'latest' to resolve it once per build run (requires fallback_version and version_source).",
+          "type": "string"
+        },
+        "fallback_version": {
+          "description": "Version used when version == 'latest' cannot be resolved (network, rate limit, no release). Required for 'latest'; ignored otherwise. A failed lookup must never silently pick a different version.",
+          "type": "string"
+        },
+        "version_source": { "$ref": "#/$defs/versionSource" },
+        "version_regex": {
+          "description": "Optional override for the tag/name -> version normalisation rule (default: after '_' -> '.', the first run of dotted digits).",
+          "type": "string"
+        },
         "repo": { "type": "string" },
         "source": { "$ref": "#/$defs/source" },
         "build_system": { "$ref": "#/$defs/buildSystem" },
@@ -151,6 +182,14 @@
           "additionalProperties": { "type": "object" }
         },
         "notes": { "type": "string" }
+      },
+      "if": {
+        "properties": { "version": { "const": "latest" } },
+        "required": ["version"]
+      },
+      "then": {
+        "description": "'latest' is unresolvable without a fallback and a provider, so both are mandatory.",
+        "required": ["fallback_version", "version_source"]
       }
     },
     "depEntry": {

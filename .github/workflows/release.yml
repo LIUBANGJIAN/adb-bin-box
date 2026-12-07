@@ -175,11 +175,25 @@ jobs:
           ABIS: ${{ github.event.inputs.abis }}
           TOOLS: ${{ github.event.inputs.tools }}
         run: |
+          # --resolve-versions: every `version: latest` entry is turned into the
+          # concrete newest stable release exactly once, here, before any build
+          # job starts.  The map is uploaded so packaging names the archive after
+          # the version that was actually compiled.
           python build/gen/generate_matrix.py tools.yml \
             --deps deps.yml \
+            --resolve-versions \
+            --resolved-out resolved-versions.json \
             ${ABIS:+--abis "$ABIS"} \
             ${TOOLS:+--only "$TOOLS"} \
             --to-github-output "$GITHUB_OUTPUT"
+
+      - name: Upload resolved versions
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: resolved-versions
+          path: resolved-versions.json
+          retention-days: 1
 
   # --------------------------------------------------------------------------
   # 2. Build every selected (tool, abi).
@@ -200,6 +214,7 @@ jobs:
       runner: ${{ matrix.runner }}
       job_name: ${{ matrix.job_name }}
       build_system: ${{ matrix.build_system }}
+      version: ${{ matrix.resolved_version }}
 
   # --------------------------------------------------------------------------
   # 3. Package, purge older releases, publish.
@@ -238,12 +253,22 @@ jobs:
           done
           find dist -type f -printf '%p\n' | sort
 
+      # `version: latest` tools must be named after the version the build jobs
+      # actually compiled — re-resolving here could pick a release published in
+      # the meantime and mislabel the binaries inside the archive.
+      - name: Download resolved versions
+        uses: actions/download-artifact@v4
+        with:
+          name: resolved-versions
+          path: _resolved
+
       - name: Package (tag version wins, one archive per tool)
         env:
           REL_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           bash build/package/package.sh \
-            --dist dist --out dist/_packages --version "$REL_VERSION" --clean
+            --dist dist --out dist/_packages --version "$REL_VERSION" \
+            --versions _resolved/resolved-versions.json --clean
 
       - name: Build release notes
         env:

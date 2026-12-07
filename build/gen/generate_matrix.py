@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from manifest import (  # noqa: E402  (path shim must run first)
     DEFAULT_ABIS,
+    LATEST,
     AbiMatrix,
     Manifest,
     ManifestError,
@@ -39,6 +40,9 @@ from manifest import (  # noqa: E402  (path shim must run first)
 
 # GitHub rejects matrices with more than this many jobs; we shard accordingly.
 DEFAULT_MAX_PER_SHARD = 256
+
+# Mirrors version_resolver's "pinned" marker: no resolution was needed.
+SOURCE_PINNED = "pinned"
 
 
 @dataclass
@@ -55,6 +59,12 @@ class MatrixEntry:
     tool_version: str
     tool_bin: str
     build_system: str
+    # `tool_version` is what the manifest literally says (possibly "latest");
+    # `resolved_version` is the concrete version this job must build.  They are
+    # recorded side by side so a released artifact can always be traced back to
+    # the upstream version it actually contains.
+    resolved_version: str
+    resolved_source: str
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -68,12 +78,18 @@ class MatrixEntry:
             "tool_version": self.tool_version,
             "tool_bin": self.tool_bin,
             "build_system": self.build_system,
+            "resolved_version": self.resolved_version,
+            "resolved_source": self.resolved_source,
         }
 
 
 @dataclass
 class BuildMatrix:
     include: List[Dict[str, Any]] = field(default_factory=list)
+    # tool_id -> {"version", "source"} for the entries that needed resolution.
+    # Empty for an all-pinned manifest (the common case), which is why the
+    # resolved-versions artifact stays tiny.
+    resolved: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
     @property
     def size(self) -> int:
@@ -103,12 +119,21 @@ class MatrixGenerator:
         max_per_shard: int = DEFAULT_MAX_PER_SHARD,
         only: Optional[List[str]] = None,
         exclude: Optional[List[str]] = None,
+        resolve_versions: bool = False,
+        timeout: float = 20.0,
     ) -> BuildMatrix:
         """Cartesian product of selected tools × their ABIs.
 
         ``abis`` restricts the ABI set, ``only``/``exclude`` restrict the tool
         set.  Unknown ids raise ``ManifestError``.  ``shard`` selects a slice of
         at most ``max_per_shard`` entries, enabling >256-job builds.
+
+        With ``resolve_versions`` (CI always passes it) every ``version:
+        latest`` entry is resolved to a concrete version exactly once, and the
+        map is recorded on the matrix so the packaging step can label the
+        artifacts with what was really built.  Without it such an entry keeps
+        the literal "latest", which ``build.sh`` refuses at fetch time -- a
+        loud failure is the only acceptable behaviour here.
         """
         known = set(self.known_tool_ids())
         only_set = set(only) if only else None
@@ -130,6 +155,7 @@ class MatrixGenerator:
 
         requested = list(abis) if abis else None
         entries: List[Dict[str, Any]] = []
+        resolved_map: Dict[str, Dict[str, str]] = {}
 
         for tool in self.manifest.enabled_tools():
             tool_id = tool["id"]
@@ -138,6 +164,15 @@ class MatrixGenerator:
             if tool_id in exclude_set:
                 continue
             tool_abis = [a for a in tool["abis"] if requested is None or a in requested]
+            # Resolved once per tool, not once per ABI (4 HTTP hits -> 1).
+            resolved_version, resolved_source = self._resolve(
+                tool, resolve_versions, timeout
+            )
+            if str(tool["version"]) == LATEST:
+                resolved_map[tool_id] = {
+                    "version": resolved_version,
+                    "source": resolved_source,
+                }
             for abi in tool_abis:
                 abi_spec = self.matrix.get(abi)
                 deps = self.manifest.resolve_deps(tool_id, abi)
@@ -152,6 +187,8 @@ class MatrixGenerator:
                     tool_version=tool["version"],
                     tool_bin=tool["bin"],
                     build_system=tool["build_system"],
+                    resolved_version=resolved_version,
+                    resolved_source=resolved_source,
                 )
                 entries.append(entry.to_dict())
 
@@ -162,7 +199,45 @@ class MatrixGenerator:
             end = start + max_per_shard
             entries = entries[start:end]
 
-        return BuildMatrix(include=entries)
+        return BuildMatrix(include=entries, resolved=resolved_map)
+
+    @staticmethod
+    def _resolve(
+        tool: Dict[str, Any], resolve_versions: bool, timeout: float
+    ) -> Any:
+        """Return ``(resolved_version, resolved_source)`` for one tool.
+
+        A pinned tool short-circuits with an EMPTY version: nothing was
+        resolved for it, ``tool_version`` already carries the truth, and an
+        empty ``resolved_version`` is what makes ``_build-tool.yml`` skip
+        ``--version`` -- passing the pinned number anyway would re-apply it over
+        ``abi_overrides`` and silently drop per-ABI version pins.
+        """
+        version = str(tool.get("version", ""))
+        if version != LATEST:
+            return "", SOURCE_PINNED
+
+        if not resolve_versions:
+            # Not an error: `--count-only` and manual matrix dumps must work
+            # offline.  CI always passes --resolve-versions, so this path only
+            # serves local inspection -- and even then it cannot leak "latest"
+            # into a build, because nothing downstream is invoked from here.
+            sys.stderr.write(
+                "MATRIX WARNING: tool %r declares version 'latest' but "
+                "--resolve-versions was not requested; resolved_version is "
+                "left empty (build.sh refuses to fetch a 'latest' URL)\n"
+                % (tool.get("id"),)
+            )
+            return "", SOURCE_PINNED
+
+        # Imported lazily: an all-pinned run never loads the network code path.
+        from version_resolver import ResolutionError, resolve_tool
+
+        try:
+            result = resolve_tool(tool, timeout=timeout)
+        except ResolutionError as exc:  # never fail the whole build over a lookup
+            raise ManifestError(str(exc)) from exc
+        return result.version, result.source
 
     def shard_count(self, max_per_shard: int = DEFAULT_MAX_PER_SHARD) -> int:
         total = self.build().size
@@ -201,6 +276,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="max entries per shard (default: %d)" % DEFAULT_MAX_PER_SHARD)
     parser.add_argument("--pretty", action="store_true", help="indent the JSON output")
     parser.add_argument("--out", default=None, help="write JSON here (default: stdout)")
+    parser.add_argument("--resolve-versions", action="store_true",
+                        help="resolve 'version: latest' entries to concrete versions "
+                             "(network; CI always passes this)")
+    parser.add_argument("--resolved-out", default=None,
+                        help="write the {tool: {version, source}} resolution map here "
+                             "(consumed by package.sh --versions)")
+    parser.add_argument("--resolve-timeout", type=float, default=20.0,
+                        help="per-request timeout in seconds (default: 20)")
     parser.add_argument("--count-only", action="store_true",
                         help="print only the number of entries")
     parser.add_argument("--to-github-output", default=None,
@@ -224,10 +307,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_per_shard=args.max_per_shard,
             only=_parse_list(args.only),
             exclude=_parse_list(args.exclude),
+            resolve_versions=args.resolve_versions,
+            timeout=args.resolve_timeout,
         )
     except ManifestError as exc:
         sys.stderr.write("MATRIX ERROR: %s\n" % exc)
         return 1
+
+    if args.resolved_out:
+        with open(args.resolved_out, "w", encoding="utf-8") as handle:
+            json.dump(build_matrix.resolved, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        sys.stderr.write(
+            "wrote %d resolved version(s) to %s\n"
+            % (len(build_matrix.resolved), args.resolved_out)
+        )
 
     # An empty matrix makes the GitHub Actions build job fail with an opaque
     # error; fail early with a clear message instead (only when not sharding,

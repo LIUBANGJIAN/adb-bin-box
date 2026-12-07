@@ -1090,3 +1090,78 @@ tools:
       args: ["--version"]
       contains: "arp-scan 1.10.0"
     notes: "GitHub tarball has no ./configure, so autoreconf runs first. Needs raw sockets (root)."
+
+  # ---------------------------------------------------------------------------
+  # busybox — sh/awk/sed/grep/tar/vi/... in ONE static binary.
+  #
+  # This is the only `version: latest` entry in the manifest: it asks for
+  # "whatever busybox.net/downloads currently lists as the newest stable
+  # release", so the pipeline never has to be edited again when upstream ships
+  # 1.39.  Resolution happens ONCE per run, before any build job starts
+  # (generate_matrix.py --resolve-versions -> build/gen/version_resolver.py),
+  # and the concrete number then travels to every ABI's build and to the
+  # packaging step — see docs/system_design.md §3.7.
+  #
+  # Why `index` and not `github`: busybox publishes no GitHub releases, and the
+  # only GitHub mirror (mirror/busybox) is stale — its newest tag is 1_36_1.
+  # The directory listing is the only authoritative source.  The pattern is
+  # anchored on the file name, which also excludes busybox-1.39.0-pre1.tar.bz2
+  # for free (the version is not followed by ".tar.bz2" there).
+  # ---------------------------------------------------------------------------
+  - id: busybox
+    name: busybox
+    version: latest
+    fallback_version: "1.38.0"
+    version_source:
+      type: index
+      url: "https://busybox.net/downloads/"
+      pattern: 'busybox-(\d+\.\d+\.\d+)\.tar\.bz2'
+    repo: mirror/busybox
+    source:
+      type: tarball
+      # .tar.bz2 is the ONLY archive format busybox.net publishes (probed
+      # 2026-12: .tar.gz is 404, and every kernel.org / distro mirror of
+      # busybox is either 404 or 403 — mirrors.edge.kernel.org, mirror.nju.edu.cn,
+      # mirrors.ustc.edu.cn, mirrors.aliyun.com, mirrors.tuna all dead for this
+      # path, so a `mirror:` fallback would only add a slow failure).
+      url: "https://busybox.net/downloads/busybox-{version}.tar.bz2"
+      strip_components: 1
+    build_system: make
+    tier: 0
+    bin: busybox
+    configure:
+      # `make defconfig` is fully non-interactive for busybox: its bundled
+      # kconfig reads /dev/null as the default-config source
+      # (scripts/kconfig/confdata.c: conf_defname = "/dev/null"), so no tty is
+      # involved.  defconfig alone is NOT enough though: CONFIG_STATIC defaults
+      # to n (Config.in), and it is the only thing that adds `-static` to
+      # CFLAGS_busybox (Makefile.flags), i.e. to the final link.  The trailing
+      # grep is an assertion, not decoration — a silently dynamic busybox would
+      # otherwise fail three steps later in the ELF gate with a much worse
+      # error message.
+      command: >-
+        make defconfig &&
+        sed -i 's/^# CONFIG_STATIC is not set$/CONFIG_STATIC=y/' .config &&
+        grep -qx 'CONFIG_STATIC=y' .config
+    make:
+      # busybox is Kbuild, and its Makefile assigns the compiler
+      # unconditionally (`CC = $(CROSS_COMPILE)gcc`), so the zig driver can only
+      # be forced in from the make command line — an exported CC is ignored.
+      # $CC/$AR are expanded by the make driver (build/systems/make.sh); without
+      # that they would reach make as the literal string "$CC".
+      #
+      # SKIP_STRIP=y: the `busybox` target runs $(CROSS_COMPILE)strip over
+      # busybox_unstripped unless SKIP_STRIP=y, and zig ships no per-target
+      # strip.  Makefile.flags declares it `?= n`, and a command-line value wins,
+      # so the artifact keeps its symbols and stays unstripped.
+      targets: ["busybox"]
+      install_target: ""          # empty => skip install; artifact from build dir
+      args: ["CC=$CC", "AR=$AR", "SKIP_STRIP=y"]
+    artifacts:
+      - path: "busybox"
+        bin_name: "busybox"
+        required: true
+    smoke:
+      args: ["--version"]
+      contains: "BusyBox v"
+    notes: "One static binary, ~400 applets (sh/awk/sed/grep/tar/vi/...). Run `busybox --list` for the set; `busybox --install -s <dir>` creates the symlinks. Replaces `toybox` on devices that ship a cut-down one. Canonical source + licence (GPL-2.0): https://busybox.net/ — the `repo` above is only the read-only GitHub mirror."

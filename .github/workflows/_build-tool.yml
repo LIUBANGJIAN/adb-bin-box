@@ -29,6 +29,12 @@ on:
         required: false
         type: string
         default: ""
+      # Concrete version for a `version: latest` entry, resolved once by the
+      # calling workflow's matrix generation.  Empty for pinned tools.
+      version:
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -59,9 +65,14 @@ jobs:
           # assumed: it is what provides /usr/share/misc/config.sub, and several
           # older projects (nload) ship a config.sub that does not know musl and
           # are repaired by copying the modern one over it.
+          # bzip2 is what `tar -j` needs, i.e. busybox's .tar.bz2 (the only
+          # archive format busybox.net publishes).  gcc is not used to compile
+          # the tools themselves (that is zig cc), but busybox's kconfig builds
+          # its `conf` helper with HOSTCC=gcc before any cross-compilation
+          # starts -- ask for it explicitly rather than trust the runner image.
           sudo apt-get install -y -qq \
-            make autoconf automake libtool pkg-config gettext bison xz-utils \
-            autotools-dev
+            make gcc autoconf automake libtool pkg-config gettext bison \
+            xz-utils bzip2 autotools-dev
 
       # Go-based entries (currently only tcping) build with the host Go
       # toolchain. Conditioned on the matrix entry so every C/C++ job pays
@@ -100,9 +111,15 @@ jobs:
           platforms: arm64,arm
 
       - name: Build ${{ inputs.job_name || inputs.tool_id }}
+        env:
+          RESOLVED_VERSION: ${{ inputs.version }}
         run: |
           LOG="$RUNNER_TEMP/build.log"
           set +e
+          VERSION_ARG=()
+          if [ -n "$RESOLVED_VERSION" ]; then
+            VERSION_ARG=(--version "$RESOLVED_VERSION")
+          fi
           bash build/engine/build.sh \
             --tool "${{ inputs.tool_id }}" \
             --abi  "${{ inputs.abi }}" \
@@ -110,7 +127,8 @@ jobs:
             --deps deps.yml \
             --root "$GITHUB_WORKSPACE" \
             --work "$RUNNER_TEMP/work" \
-            --dist "$GITHUB_WORKSPACE/dist" 2>&1 | tee "$LOG"
+            --dist "$GITHUB_WORKSPACE/dist" \
+            ${VERSION_ARG[@]+"${VERSION_ARG[@]}"} 2>&1 | tee "$LOG"
           status="${PIPESTATUS[0]}"
           if [ "$status" -ne 0 ]; then
             echo "::error::build failed status=$status tool=${{ inputs.tool_id }} abi=${{ inputs.abi }}"

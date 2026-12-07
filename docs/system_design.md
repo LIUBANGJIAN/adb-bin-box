@@ -137,7 +137,8 @@ adb-bin-box/
 │   ├── gen/
 │   │   ├── schema.json                        # tools.yml / deps.yml 的 JSON Schema
 │   │   ├── manifest.py                        # 清单加载 / 校验 / 默认值展开 / 依赖解析
-│   │   └── generate_matrix.py                 # 清单 → strategy.matrix JSON（含分片）
+│   │   ├── version_resolver.py                # `version: latest` → 具体版本（index/github，可注入 fetch）
+│   │   └── generate_matrix.py                 # 清单 → strategy.matrix JSON（含分片 + 版本解析）
 │   │
 │   ├── engine/
 │   │   ├── build.sh                           # ★ 通用构建引擎入口
@@ -167,6 +168,12 @@ adb-bin-box/
 │       ├── build_local.sh                     # 本地复现构建（不依赖 CI）
 │       └── install-zig.sh                     # 本地/CI 安装固定版本 zig（含缓存目录设置）
 │
+├── build/tests/                               # 离线单测（lint workflow 执行，零网络）
+│   ├── test_version_resolver.py               # 版本解析：两个 provider / 失败退路 / 缓存 / CLI
+│   ├── test_manifest_latest.py                # latest 校验 + 版本覆盖 → source.url 重展开
+│   ├── test_make_args.sh                      # make.args 的 $CC/$CXXFLAGS 展开与边界规则
+│   └── test_package_versions.sh               # 归档名必须带真实版本；缺映射必须失败
+│
 ├── patches/                                   # 每库补丁（按需）
 │   └── .gitkeep
 │
@@ -184,6 +191,7 @@ adb-bin-box/
 - `build/engine/* + build/systems/*`：只做"编译"，**不读 yml 之外的知识**。
 - `build/verify/*`：只做"判定对错"，无副作用。
 - `build/package/*`：只做"收集与命名"。
+- `build/tests/*`：只做"离线验证上面四层"，**不联网、不编译**。
 
 ---
 
@@ -388,7 +396,12 @@ classDiagram
 |---|---|---|---|
 | `id` | string | ✅ | 唯一 slug（小写、`-`），同时是默认 `bin` 名、产物目录名、矩阵 key |
 | `name` | string | ➖ | 展示名，默认 = `id` |
-| `version` | string | ✅ | 上游版本（用于拼 source URL、产物命名、冒烟断言） |
+| `version` | string | ✅ | 上游版本（用于拼 source URL、产物命名、冒烟断言）；或字面量 `latest`，表示"每次构建解析一次上游最新稳定版"（见 §3.7） |
+| `fallback_version` | string | `latest` 必填 | 解析失败时唯一允许的退路；缺失则清单直接不合法 |
+| `version_source.type` | enum | `latest` 必填 | `index`（抓目录索引，busybox.net 用）/ `github`（`releases/latest` → `tags`） |
+| `version_source.url` | string | `index` 必填 | 列出发布包的页面，如 `https://busybox.net/downloads/` |
+| `version_source.pattern` | string | `index` 必填 | 正则，第 1 组是版本号；**锚定在文件名上**，天然排除 `-rc/-pre` 快照 |
+| `version_regex` | string | ➖ | 覆盖 `tag/name → version` 的归一化正则（默认：`_`→`.` 后取第一段点分数字） |
 | `repo` | string | ➖ | `owner/name`，用于 GitHub release 下载与来源记录 |
 | `source.type` | enum | ➖ | `tarball`(默认) / `git` / `local` |
 | `source.url` | string | ✅ | 支持 `{version}` `{tag}` 模板；`strip_components` 默认 1 |
@@ -405,9 +418,12 @@ classDiagram
 | `configure.command` | string | ➖ | `build_system=script` 时的完整配置命令 |
 | `configure.bootstrap` | string[] | ➖ | 如 `[autoreconf -fi]`（无 configure 时） |
 | `make.targets` | string[] | ➖ | 默认 `[all]` |
-| `make.install_target` | string | ➖ | 默认 `install` |
+| `make.install_target` | string | ➖ | 默认 `install`；置空则跳过 install，直接从 build dir 取产物（busybox / stress-ng） |
+| `make.install_vars` | string[] | ➖ | 仅传给 install 目标的变量 |
+| `make.args` | string[] | ➖ | 传给 make 的变量/开关（`STATIC=1`、`SKIP_STRIP=y`…）。**可引用 Zig 契约变量**（`$CC` `$AR` `$CFLAGS` …），由 make driver 在构建时展开，见 §3.8 |
 | `hooks.pre_configure/post_configure/pre_build/post_build/post_install` | string[] | ➖ | 内联 shell 命令或脚本路径 |
 | `patches` | string[] | ➖ | 相对 `patches/` 的补丁文件 |
+| `uapi_fresh` | string / string[] | ➖ | 工具自带的、比 zig 副本更新的 Linux UAPI 根（相对 `$SRC_DIR`），会被镜像覆盖到 zig 的 include 树 |
 | `artifacts[]` | ArtifactRule[] | ➖ | 产物定位规则；缺省则取 `install` 到 `$PREFIX/bin/<bin>` |
 | `artifacts[].path` | string(glob) | ✅(规则内) | 相对 `$PREFIX` 或 `ctx.build_dir` |
 | `artifacts[].bin_name` | string | ➖ | 落地改名 |
@@ -588,6 +604,51 @@ export PKG_CONFIG="pkg-config --static"
 export CONFIG_SITE="$BUILD_DIR/config.site"           # autotools 加速/规避缓存变量
 ```
 
+### 3.7 `version: latest` 解析链（"每次编译都是上游最新稳定版"）
+
+有些上游一年只发一两个版本，把版本号钉在清单里会**静默腐化**；而构建又必须拿到**具体**版本号（否则 `source.url` 会展开成 `...-latest.tar.bz2`，几分钟后才 404）。折中方案：**清单写 `latest`，构建前解析一次**。
+
+```mermaid
+flowchart LR
+    A["tools.yml<br/>version: latest"] --> B["generate_matrix.py<br/>--resolve-versions"]
+    B --> C["version_resolver.py<br/>index / github provider"]
+    C -->|成功| D["resolved_version = 1.38.0"]
+    C -->|失败| E["fallback_version<br/>+ ::warning::"]
+    D --> F["矩阵字段 resolved_version"]
+    E --> F
+    F --> G["_build-tool.yml<br/>--version 1.38.0"]
+    G --> H["build.sh --version<br/>manifest.py 重新展开 source.url"]
+    F --> I["package.sh --versions<br/>归档名 / manifest.json 用真实版本"]
+```
+
+| 环节 | 契约 |
+|---|---|
+| **解析时机** | 每个 **tool** 一次（不是每个 ABI 一次），在 `generate` / `prepare` job 里、任何构建开始之前。四个 ABI 共用同一个数字 |
+| **provider `index`** | 抓目录列表页，`pattern` 的**第 1 组**即版本；`pattern` 锚定文件名，因此 `busybox-1.39.0-pre1.tar.bz2` 天然不匹配 |
+| **provider `github`** | `GET /repos/{repo}/releases/latest`（已排除 draft/prerelease）→ 回退 `/tags`（**需自行过滤** `-rc/-beta/-alpha/-pre/-dev`），tag 经归一化（`curl-8_22_0` → `8.22.0`） |
+| **失败策略** | 只有一条合法退路：该条目自己的 `fallback_version`，并同时打 `::warning::`（走 stderr，绝不污染 stdout 的 JSON）。没有 `fallback_version` 的 `latest` 条目**清单校验阶段就拒绝** |
+| **不得重解析** | `package.sh` 只接受 `--versions` 传进来的映射，绝不自己再查一次 —— 否则构建完成后上游又发新版，会把一批二进制标成错误的版本号 |
+| **找不到映射** | `package.sh` **exit 1**，绝不把字符串 `latest` 写进归档名 |
+| **未开解析** | `generate_matrix.py` 打 `MATRIX WARNING` 且 `resolved_version` 留空；`build.sh` 见到 `TOOL_VERSION=latest` 直接 fail-fast |
+| **`resolved_version` 留空** | 只对 **pinned** 工具发生。此时不应传 `--version`，否则会盖掉 `abi_overrides` 里的按 ABI 版本号 |
+
+> 只有 busybox 用 `latest`（`version_source.type: index`，因为上游不发 GitHub release，唯一的 GitHub 镜像 `mirror/busybox` 还停在 `1_36_1`）。其余 25 个工具仍是钉死版本。
+
+### 3.8 `make.args` 里的 Zig 契约变量展开
+
+`manifest.py` 把 `make.args` 以**单引号**形式发射给 driver，所以 `CC=$CC` 到 driver 手上是**字面字符串**。部分上游 Makefile 对编译器是**无条件赋值**（busybox：`CC = $(CROSS_COMPILE)gcc`），环境变量根本改不动它，只能从 make 命令行覆盖，因此 `build/systems/make.sh` 在调用 make 前做一次白名单展开：
+
+```sh
+CC="/opt/zig/zig cc -target aarch64-linux-musl"
+expand_make_args out 'CC=$CC' 'AR=$AR' 'SKIP_STRIP=y'
+# -> out=('CC=/opt/zig/zig cc -target aarch64-linux-musl' '/usr/bin/llvm-ar' ...)
+```
+
+* 白名单：`CC CXX AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS CPPFLAGS PREFIX SRC_DIR BUILD_DIR ZIG_TARGET ABI JOBS`（含 `${VAR}` 与 `$VAR` 两种写法）。
+* **纯参数替换，绝不 `eval`** —— 清单内容无法借此变成任意代码。
+* 边界规则：`$CXX` 不得吃掉 `$CXXFLAGS`、`$CC` 不得吃掉 `$CCACHE`（要求名字后紧跟非 `[A-Za-z0-9_]`）。这条是被测试抓出来的真实缺陷，见 `build/tests/test_make_args.sh`。
+* 不含 `$` 的参数（`STATIC=1`、`PCAP=0`…）原样透传；空元素被丢弃。
+
 ---
 
 ## 4. 程序调用流程（sequenceDiagram）
@@ -601,6 +662,7 @@ sequenceDiagram
     participant GH as GitHub
     participant Gen as build.yml :: generate job
     participant ML as build/gen/manifest.py
+    participant VR as build/gen/version_resolver.py
     participant MG as build/gen/generate_matrix.py
     participant BJ as build.yml :: build job (matrix)
 
@@ -608,13 +670,16 @@ sequenceDiagram
     GH->>Gen: 启动 generate job
     Gen->>ML: load("tools.yml","deps.yml") + validate() + expand_defaults()
     ML-->>Gen: Manifest（已校验、依赖已解析）
-    Gen->>MG: build(manifest, abis=defaults, shard=0)
+    Gen->>MG: build(manifest, abis=defaults, shard=0, resolve_versions=True)
+    MG->>VR: resolve_tool()  ← 每个 `version: latest` 一次（不是每 ABI 一次）
+    VR-->>MG: {version, source}（失败则 fallback_version + ::warning::）
     MG->>MG: 笛卡尔积 tools.enabled × abis → include[]
     MG->>MG: 若 include > 256 → 自动分片（每片 ≤256）
-    MG-->>Gen: BuildMatrix JSON
+    MG-->>Gen: BuildMatrix JSON（每项含 resolved_version）+ resolved-versions.json
     Gen->>GH: echo "matrix=$JSON" >> $GITHUB_OUTPUT
+    Gen->>GH: upload-artifact resolved-versions（供 package job 用）
     GH->>BJ: strategy.matrix = fromJSON(needs.generate.outputs.matrix)
-    Note over BJ: 展开为 N 个 job（5 库 × 4 ABI = 20），fail-fast=false
+    Note over BJ: 展开为 N 个 job（26 库 × 4 ABI，stunnel 少一个 = 103），fail-fast=false
 ```
 
 ### 4.2 单个 tool × abi 完整构建（可复用 workflow 内）

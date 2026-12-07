@@ -28,6 +28,7 @@ DIST="$REPO_ROOT/dist"
 OUT="$REPO_ROOT/dist/_packages"
 VERSION=""
 TOOLS_YML="$REPO_ROOT/tools.yml"
+VERSIONS_FILE=""
 CLEAN=0
 
 while [ $# -gt 0 ]; do
@@ -36,10 +37,16 @@ while [ $# -gt 0 ]; do
     --out)     OUT="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --tools)   TOOLS_YML="$2"; shift 2 ;;
+    --versions) VERSIONS_FILE="$2"; shift 2 ;;
     --clean)   CLEAN=1; shift ;;
     -h|--help)
       cat >&2 <<'EOF'
-usage: package.sh [--dist <dir>] [--out <dir>] [--version <v>] [--tools tools.yml] [--clean]
+usage: package.sh [--dist <dir>] [--out <dir>] [--version <v>] [--tools tools.yml]
+                  [--versions <resolved-versions.json>] [--clean]
+
+  --versions  map produced by `generate_matrix.py --resolved-out`; REQUIRED for
+              any tool whose tools.yml entry says `version: latest`, because the
+              archive name must carry the version that was actually built.
 EOF
       exit 0 ;;
     *) echo "package.sh: unknown argument: $1" >&2; exit 1 ;;
@@ -86,6 +93,35 @@ tool_notes()   { tool_field "$1" notes; }
 tool_repo()    { tool_field "$1" repo; }
 
 # --------------------------------------------------------------------------- #
+# `version: latest` resolution map                                             #
+# --------------------------------------------------------------------------- #
+# The version that was actually built is decided once, in the generate job
+# (generate_matrix.py --resolve-versions), and handed over as a JSON map.  The
+# archive name must use THAT number: re-resolving here could pick a release that
+# appeared after the build finished and mislabel every binary inside it.
+VERSIONS_TSV=""
+resolved_version_of() {
+  # resolved_version_of <tool-id> -> prints nothing when not in the map
+  [ -n "$VERSIONS_TSV" ] || return 0
+  awk -F'\t' -v want="$1" '$1 == want { print $2; exit }' "$VERSIONS_TSV" 2>/dev/null || true
+}
+
+if [ -n "$VERSIONS_FILE" ]; then
+  [ -f "$VERSIONS_FILE" ] || { echo "package.sh: --versions file not found: $VERSIONS_FILE" >&2; exit 1; }
+  VERSIONS_TSV="$(mktemp -t adbbinbox-vers.XXXXXX)"
+  "$PYTHON" - "$VERSIONS_FILE" >"$VERSIONS_TSV" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+for tool, entry in sorted(data.items()):
+    version = entry.get("version") if isinstance(entry, dict) else entry
+    if version:
+        print("%s\t%s" % (tool, version))
+PY
+  trap 'rm -f "$VERSIONS_TSV"' EXIT
+fi
+
+# --------------------------------------------------------------------------- #
 # ONE archive per tool                                                         #
 # --------------------------------------------------------------------------- #
 ASSETS=()
@@ -101,6 +137,15 @@ for tool_dir in "$DIST"/*/; do
     continue
   fi
   version="$(tool_version "$tool")"
+  if [ "$version" = "latest" ]; then
+    version="$(resolved_version_of "$tool")"
+    if [ -z "$version" ]; then
+      echo "package.sh: ERROR $tool declares version: latest but no resolved" \
+           "version was supplied (pass --versions <resolved-versions.json>)" >&2
+      exit 1
+    fi
+    echo "package.sh: $tool -> resolved upstream version $version"
+  fi
   [ -n "$version" ] || version="0"
   # The registered binary name for this tool (tools.yml `bin`).  When present we
   # package ONLY that file per ABI — this keeps stray files (logs, notes, ...)
@@ -242,14 +287,14 @@ fi
 # --------------------------------------------------------------------------- #
 # manifest.json (one entry per tool)                                          #
 # --------------------------------------------------------------------------- #
-"$PYTHON" - "$OUT" "$DIST" "$VERSION" "$TOOLS_YML" <<'PY'
+"$PYTHON" - "$OUT" "$DIST" "$VERSION" "$TOOLS_YML" "$VERSIONS_TSV" <<'PY'
 import datetime
 import hashlib
 import json
 import os
 import sys
 
-out_dir, dist, version, tools_yml = sys.argv[1:5]
+out_dir, dist, version, tools_yml, versions_tsv = sys.argv[1:6]
 
 
 def sha256_file(path):
@@ -260,13 +305,26 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+# `version: latest` entries were resolved during the build; the manifest must
+# publish that exact number, not the word "latest".
+resolved = {}
+if versions_tsv and os.path.isfile(versions_tsv):
+    with open(versions_tsv, "r", encoding="utf-8") as fh:
+        for line in fh:
+            tool, _, ver = line.rstrip("\n").partition("\t")
+            if tool and ver:
+                resolved[tool] = ver
+
 versions, bins, order = {}, {}, []
 try:
     import yaml
     with open(tools_yml, "r", encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
     for tool in data.get("tools", []):
-        versions[tool["id"]] = tool.get("version", "0")
+        declared = tool.get("version", "0")
+        if str(declared) == "latest":
+            declared = resolved.get(tool["id"], "latest")
+        versions[tool["id"]] = declared
         bins[tool["id"]] = tool.get("bin", "")
         order.append(tool["id"])
 except Exception:

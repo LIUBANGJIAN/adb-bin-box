@@ -32,6 +32,7 @@ WORK_ROOT="${WORK_ROOT:-${RUNNER_TEMP:-$REPO_ROOT}/work}"
 DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
 SKIP_SMOKE=0
 SKIP_VERIFY=0
+VERSION_OVERRIDE=""
 
 usage() {
   cat >&2 <<'EOF'
@@ -40,6 +41,8 @@ Usage: build.sh --tool <id> --abi <abi> [options]
 Options:
   --tool <id>            tool id from tools.yml (required)
   --abi <abi>            Android ABI, e.g. arm64-v8a (required)
+  --version <v>          concrete version for a `version: latest` entry
+                         (generate_matrix.py --resolve-versions supplies it)
   --manifest <path>      path to tools.yml          (default: <root>/tools.yml)
   --deps <path>          path to deps.yml           (default: <root>/deps.yml)
   --root <path>          repository root            (default: script root)
@@ -55,6 +58,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --tool)        TOOL_ID="$2"; shift 2 ;;
     --abi)         ABI="$2"; shift 2 ;;
+    --version)     VERSION_OVERRIDE="$2"; shift 2 ;;
     --manifest)    MANIFEST="$2"; shift 2 ;;
     --deps)        DEPS_MANIFEST="$2"; shift 2 ;;
     --root)        REPO_ROOT="$2"; shift 2 ;;
@@ -85,6 +89,10 @@ DIST_TOOL_DIR="$DIST_DIR/$TOOL_ID/$ABI"
 RULES_FILE="$WORK_ROOT/out/$TOOL_ID/$ABI.rules"
 
 emit_context() {
+  local extra=()
+  if [ -n "$VERSION_OVERRIDE" ]; then
+    extra=(--version "$VERSION_OVERRIDE")
+  fi
   "$PYTHON" "$MANIFEST_PY" shell \
     --tools "$MANIFEST" \
     --deps "$DEPS_MANIFEST" \
@@ -92,7 +100,8 @@ emit_context() {
     --abi "$ABI" \
     --prefix "$PREFIX" \
     --src-dir "$SRC_DIR" \
-    --build-dir "$BUILD_DIR"
+    --build-dir "$BUILD_DIR" \
+    ${extra[@]+"${extra[@]}"}
 }
 
 log "work=$WORK_ROOT"
@@ -125,6 +134,18 @@ if [ "$OUT_OF_TREE" -eq 0 ]; then
 fi
 
 log "system=$BUILD_SYSTEM out_of_tree=$OUT_OF_TREE bin=$TOOL_BIN deps=[${DEP_IDS[*]:-}]"
+
+# A `version: latest` entry is only a request for "newest stable at generation
+# time"; it is resolved once by generate_matrix.py --resolve-versions and then
+# passed in via --version.  Reaching this point with the literal "latest" means
+# the caller skipped that step, and the source URL would expand to
+# `...-latest.tar.bz2` -- a 404 several minutes into the job.  Refuse instead.
+if [ "$TOOL_VERSION" = "latest" ]; then
+  die "tool '$TOOL_ID' declares version 'latest' but no concrete version was given.
+     Run: python build/gen/version_resolver.py --tools $MANIFEST --out resolved.json
+     then pass --version \"\$(...)\" (CI does this via generate_matrix.py
+     --resolve-versions and the resolved_version matrix field)."
+fi
 
 # Export the context so driver sub-shells and hooks can rely on it.
 export REPO_ROOT SRC_DIR BUILD_DIR PREFIX ZIG_TARGET ABI TOOL_ID TOOL_BIN TOOL_VERSION

@@ -29,7 +29,24 @@ jobs:
         run: python -m pip install --upgrade pip pyyaml yamllint
 
       - name: Python syntax (compile all)
-        run: python -m py_compile build/gen/manifest.py build/gen/generate_matrix.py build/verify/elf_check.py
+        run: |
+          python -m py_compile \
+            build/gen/manifest.py \
+            build/gen/version_resolver.py \
+            build/gen/generate_matrix.py \
+            build/verify/elf_check.py
+
+      # Fully offline: the version resolver only reaches the network through an
+      # injectable fetch(), so every test injects its own transport.
+      - name: Python unit tests (offline)
+        run: python -m unittest discover -s build/tests -p "test_*.py" -v
+
+      - name: Shell unit tests (offline)
+        run: |
+          for t in build/tests/test_*.sh; do
+            echo "=== $t ==="
+            bash "$t"
+          done
 
       - name: Python unit smoke (matrix generation)
         run: |
