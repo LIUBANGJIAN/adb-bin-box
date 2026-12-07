@@ -428,6 +428,17 @@ tools:
     source:
       type: tarball
       url: "https://www.nano-editor.org/dist/v8/nano-{version}.tar.xz"
+      # www.nano-editor.org is not reliably reachable from GitHub runners:
+      # run 47816329813 lost three ABIs to `curl: (28) Failed to connect ...
+      # after 30002 ms` across all three retries while the origin itself was
+      # fine from a normal host.  GNU is nano's official publisher and
+      # ftp.gnu.org answered 200 while the origin timed out; the mirrored
+      # tarball unpacks to nano-8.1/ with configure.ac reading
+      # AC_INIT([GNU nano], [8.1]), i.e. the same release (the origin could not
+      # be fetched at the time, so this is a version check, not a byte compare).
+      # A mirror, not a replacement: the origin stays first so the canonical
+      # source is still preferred whenever it is reachable.
+      mirror: "https://ftp.gnu.org/gnu/nano/nano-{version}.tar.xz"
       strip_components: 1
     build_system: autotools
     tier: 2
@@ -1139,10 +1150,34 @@ tools:
       # grep is an assertion, not decoration — a silently dynamic busybox would
       # otherwise fail three steps later in the ELF gate with a much worse
       # error message.
+      #
+      # CONFIG_TC=n: networking/tc.c gates only cbq_*_opt() behind `#if 0` for the
+      # parser, but cbq_print_opt() is emitted unconditionally and hard-references
+      # TCA_CBQ_{RATE,LSSOPT,WRROPT,FOPT,OVL_STRATEGY} plus struct tc_cbq_*. Those
+      # were dropped from the kernel uapi long ago (zero occurrences in
+      # include/uapi/linux/pkt_sched.h at v6.6, v6.12 and v6.15 alike), so no
+      # modern libc header set has them — zig's musl follows the current uapi and
+      # therefore cannot compile tc.c at all:
+      #   error: use of undeclared identifier 'TCA_CBQ_LSSOPT'
+      # This is an upstream busybox defect, not a zig one (distros that still
+      # build tc carry either older headers or their own patch).  Turning the
+      # applet off costs one rarely-needed command out of ~400 and, unlike a
+      # source patch, it cannot rot: `version: latest` keeps moving the source
+      # under us, and a patch would have to be re-validated on every release.
+      #
+      # The second `sed` only edits .config, which Kbuild reads as a make
+      # variable; include/autoconf.h (what IF_TC() expands from) is regenerated
+      # by `silentoldconfig`.  Without that step the tc applet stays referenced
+      # in applets.h and the final link fails on an undefined tc_main.  Upstream
+      # documents exactly this trap in scripts/kconfig/Makefile ("Mtime
+      # granularity problem"), which is also why silentoldconfig sleeps 1s.
       command: >-
         make defconfig &&
         sed -i 's/^# CONFIG_STATIC is not set$/CONFIG_STATIC=y/' .config &&
-        grep -qx 'CONFIG_STATIC=y' .config
+        sed -i 's/^CONFIG_TC=y$/# CONFIG_TC is not set/' .config &&
+        make silentoldconfig &&
+        grep -qx 'CONFIG_STATIC=y' .config &&
+        ! grep -qx 'CONFIG_TC=y' .config
     make:
       # busybox is Kbuild, and its Makefile assigns the compiler
       # unconditionally (`CC = $(CROSS_COMPILE)gcc`), so the zig driver can only
