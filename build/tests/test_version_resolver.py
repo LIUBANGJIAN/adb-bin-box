@@ -22,6 +22,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import version_resolver as vr  # noqa: E402
 
+# The resolver sleeps between retries.  Failures are deliberately exercised
+# below, so without this the suite would spend seconds doing nothing.
+# RetryTest installs its own recorder where the delays themselves are asserted.
+vr._SLEEP = lambda _seconds: None
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # A directory listing shaped like https://busybox.net/downloads/ — it must
@@ -185,6 +190,106 @@ class IndexProviderTest(unittest.TestCase):
                     {"https://busybox.net/downloads/": (200, INDEX_HTML)}
                 ),
             )
+
+
+class RetryTest(unittest.TestCase):
+    """A single blip must not demote a `latest` tool to its fallback.
+
+    Regression guard for run 47958645679, where the index lookup answered
+    ``HTTP 0`` on the first (and only) attempt from a GitHub runner while the
+    same URL was 200 three out of three elsewhere.  The build still produced
+    1.38.0 via `fallback_version`, but only by luck: the fallback happened to
+    equal the current release, so a stale fallback would have shipped an old
+    binary with no visible symptom beyond a warning.
+    """
+
+    URL_INDEX = "https://busybox.net/downloads/"
+
+    def setUp(self):
+        self._real_sleep = vr._SLEEP
+        vr._SLEEP = lambda _seconds: None
+
+    def tearDown(self):
+        vr._SLEEP = self._real_sleep
+
+    @staticmethod
+    def flaky_fetch(sequence, calls=None):
+        """Answer with ``sequence[i]`` per call, repeating the last entry."""
+        state = {"i": 0}
+
+        def fetch(url, headers, timeout):
+            if calls is not None:
+                calls.append(url)
+            item = sequence[min(state["i"], len(sequence) - 1)]
+            state["i"] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        return fetch
+
+    def test_transport_blip_is_retried_then_resolved(self):
+        calls = []
+        delays = []
+        vr._SLEEP = delays.append
+        resolved = vr.resolve_index(
+            self.URL_INDEX,
+            BUSYBOX_PATTERN,
+            fetch=self.flaky_fetch([(0, ""), (0, ""), (200, INDEX_HTML)], calls),
+        )
+        self.assertEqual(resolved.version, "1.38.0")
+        self.assertEqual(resolved.source, vr.SOURCE_INDEX)
+        self.assertEqual(len(calls), 3, "all three attempts must be used")
+        self.assertEqual(delays, [1.0, 3.0], "backoff between attempts")
+
+    def test_raising_transport_is_retried(self):
+        resolved = vr.resolve_index(
+            self.URL_INDEX,
+            BUSYBOX_PATTERN,
+            fetch=self.flaky_fetch(
+                [RuntimeError("tls handshake"), (200, INDEX_HTML)]
+            ),
+        )
+        self.assertEqual(resolved.version, "1.38.0")
+
+    def test_server_error_is_retried(self):
+        resolved = vr.resolve_index(
+            self.URL_INDEX,
+            BUSYBOX_PATTERN,
+            fetch=self.flaky_fetch([(503, ""), (200, INDEX_HTML)]),
+        )
+        self.assertEqual(resolved.version, "1.38.0")
+
+    def test_404_is_never_retried(self):
+        calls = []
+        with self.assertRaises(vr.ResolutionError):
+            vr.resolve_index(
+                self.URL_INDEX,
+                BUSYBOX_PATTERN,
+                fetch=self.flaky_fetch([(404, ""), (200, INDEX_HTML)], calls),
+            )
+        self.assertEqual(len(calls), 1, "a wrong URL must fail fast, not burn 4s")
+
+    def test_exhausted_retries_report_the_attempt_count(self):
+        calls = []
+        with self.assertRaises(vr.ResolutionError) as ctx:
+            vr.resolve_index(
+                self.URL_INDEX,
+                BUSYBOX_PATTERN,
+                fetch=self.flaky_fetch([(0, "")], calls),
+            )
+        self.assertEqual(len(calls), vr.RETRY_ATTEMPTS)
+        self.assertIn("after 3 attempt(s)", str(ctx.exception))
+
+    def test_github_release_lookup_is_retried(self):
+        body = json.dumps({"name": "8.22.0", "tag_name": "curl-8_22_0"})
+        calls = []
+        resolved = vr.resolve_github(
+            "curl/curl",
+            fetch=self.flaky_fetch([(0, ""), (200, body)], calls),
+        )
+        self.assertEqual(resolved.source, vr.SOURCE_GITHUB_RELEASE)
+        self.assertEqual(len(calls), 2, "retried once, never reached /tags")
 
 
 class GithubProviderTest(unittest.TestCase):

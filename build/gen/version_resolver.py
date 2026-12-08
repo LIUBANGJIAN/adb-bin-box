@@ -48,6 +48,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -67,6 +68,20 @@ SOURCE_PINNED = "pinned"
 
 DEFAULT_TIMEOUT = 20
 
+# A single dropped connection must not demote a `latest` tool to its fallback.
+# busybox.net is intermittently unreachable from GitHub runners: run
+# 47958645679 failed the lookup with "HTTP 0" while the same URL answered 200
+# three out of three from a normal host in the same minute.  The bash side
+# (`fetch_source`) already retries three times, but the resolver did not, so one
+# blip silently changed *how* the version was decided even though the artifact
+# came out right.
+#
+# Only transient failures are retried.  A 404 or a 403 means the manifest is
+# wrong (bad URL, renamed directory), and repeating it would just burn seconds
+# before the same fatal error.
+RETRY_ATTEMPTS = 3
+RETRY_BACKOFF = (1.0, 3.0)  # seconds slept before attempt 2 and attempt 3
+
 # A version is one or more dotted numbers ("1.38.0", "1.38", "2024.86").
 VERSION_RE = re.compile(r"\d+(?:\.\d+)+")
 CLEAN_VERSION_RE = re.compile(r"^[vV]?\d+(?:\.\d+)+$")
@@ -77,6 +92,10 @@ GITHUB_TAGS_URL = "https://api.github.com/repos/{repo}/tags?per_page=100"
 
 # fetch(url, headers, timeout) -> (status, body); status 0 == transport failure
 Fetch = Callable[[str, Dict[str, str], float], Tuple[int, str]]
+
+# Indirection so the offline tests can neutralise the backoff without threading
+# a `sleep` keyword through every public entry point.
+_SLEEP: Callable[[float], None] = time.sleep
 
 
 class ResolutionError(RuntimeError):
@@ -195,6 +214,48 @@ def _request(
     return int(status), body or "", None
 
 
+def _is_transient(status: int, transport_error: Optional[str]) -> bool:
+    """True when repeating the very same request could plausibly succeed."""
+    if transport_error is not None or status == 0:
+        return True
+    return status == 429 or 500 <= status < 600
+
+
+def _request_retry(
+    fetch: Fetch,
+    url: str,
+    headers: Dict[str, str],
+    timeout: float,
+    *,
+    attempts: int = RETRY_ATTEMPTS,
+    backoff: Tuple[float, ...] = RETRY_BACKOFF,
+) -> Tuple[int, str, Optional[str]]:
+    """``_request`` with bounded retries on transient failures.
+
+    Returns the last ``(status, body, error)`` triple, so callers keep their
+    existing ``status == 0`` / ``status == 200`` branching unchanged: exhausting
+    the retries looks exactly like a single failed attempt did before.
+    """
+    attempts = max(1, int(attempts))
+    last: Tuple[int, str, Optional[str]] = (0, "", "no attempt made")
+    for index in range(attempts):
+        status, body, error = _request(fetch, url, headers, timeout)
+        if not _is_transient(status, error):
+            return status, body, error
+        last = (status, body, error)
+        if index + 1 < attempts:
+            delay = backoff[min(index, len(backoff) - 1)] if backoff else 0.0
+            # Plain stderr, not warn(): an intermediate retry is not a finding.
+            # Only the final failure earns the ::warning:: annotation.
+            sys.stderr.write(
+                "VERSION RESOLVER: %s: attempt %d/%d failed (%s); retrying in %.0fs\n"
+                % (url, index + 1, attempts, error or ("HTTP %d" % status), delay)
+            )
+            if delay > 0:
+                _SLEEP(delay)
+    return last
+
+
 def _parse_json(body: str) -> Any:
     try:
         return json.loads(body)
@@ -231,11 +292,16 @@ def resolve_index(
     timeout: float = DEFAULT_TIMEOUT,
 ) -> Resolved:
     """Resolve the newest stable version listed at ``url``."""
-    status, body, transport_error = _request(
+    status, body, transport_error = _request_retry(
         fetch or _default_fetch, url, _headers(), timeout
     )
-    if transport_error:
-        raise ResolutionError("index %s: %s" % (url, transport_error))
+    if transport_error or status == 0:
+        # status 0 without an exception is the default fetch's way of saying the
+        # connection never produced a response; both mean "retried and still down".
+        raise ResolutionError(
+            "index %s: %s after %d attempt(s)"
+            % (url, transport_error or "connection failed (HTTP 0)", RETRY_ATTEMPTS)
+        )
     if status != 200:
         raise ResolutionError("index %s: HTTP %d" % (url, status))
     version = pick_highest(_index_versions(body, pattern))
@@ -284,7 +350,7 @@ def resolve_github(
     session = fetch or _default_fetch
     headers = _headers()
 
-    status, body, transport_error = _request(
+    status, body, transport_error = _request_retry(
         session, GITHUB_RELEASES_LATEST_URL.format(repo=repo), headers, timeout
     )
     reasons: List[str] = []
@@ -302,7 +368,7 @@ def resolve_github(
     else:
         reasons.append("releases/latest: HTTP %d" % status)
 
-    status, body, transport_error = _request(
+    status, body, transport_error = _request_retry(
         session, GITHUB_TAGS_URL.format(repo=repo), headers, timeout
     )
     if transport_error:

@@ -137,7 +137,7 @@ adb-bin-box/
 │   ├── gen/
 │   │   ├── schema.json                        # tools.yml / deps.yml 的 JSON Schema
 │   │   ├── manifest.py                        # 清单加载 / 校验 / 默认值展开 / 依赖解析
-│   │   ├── version_resolver.py                # `version: latest` → 具体版本（index/github，可注入 fetch）
+│   │   ├── version_resolver.py                # `version: latest` → 具体版本（index/github，可注入 fetch，瞬时失败重试 3 次）
 │   │   └── generate_matrix.py                 # 清单 → strategy.matrix JSON（含分片 + 版本解析）
 │   │
 │   ├── engine/
@@ -626,6 +626,7 @@ flowchart LR
 | **解析时机** | 每个 **tool** 一次（不是每个 ABI 一次），在 `generate` / `prepare` job 里、任何构建开始之前。四个 ABI 共用同一个数字 |
 | **provider `index`** | 抓目录列表页，`pattern` 的**第 1 组**即版本；`pattern` 锚定文件名，因此 `busybox-1.39.0-pre1.tar.bz2` 天然不匹配 |
 | **provider `github`** | `GET /repos/{repo}/releases/latest`（已排除 draft/prerelease）→ 回退 `/tags`（**需自行过滤** `-rc/-beta/-alpha/-pre/-dev`），tag 经归一化（`curl-8_22_0` → `8.22.0`） |
+| **瞬时失败重试** | 每个 URL 最多 **3 次**（间隔 1s / 3s）。只重试**传输失败 / HTTP 0 / 429 / 5xx**；`404`/`403` 立即失败——那是清单写错（URL 改名、目录消失），重试只会白等 4 秒。证据：run 47958645679 首次查询 busybox.net 返回 `HTTP 0`（同分钟本机 3/3 = 200），当时无重试，因此直接掉到 `fallback_version` |
 | **失败策略** | 只有一条合法退路：该条目自己的 `fallback_version`，并同时打 `::warning::`（走 stderr，绝不污染 stdout 的 JSON）。没有 `fallback_version` 的 `latest` 条目**清单校验阶段就拒绝** |
 | **不得重解析** | `package.sh` 只接受 `--versions` 传进来的映射，绝不自己再查一次 —— 否则构建完成后上游又发新版，会把一批二进制标成错误的版本号 |
 | **找不到映射** | `package.sh` **exit 1**，绝不把字符串 `latest` 写进归档名 |
